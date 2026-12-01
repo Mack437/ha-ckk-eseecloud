@@ -1,12 +1,12 @@
 name: CKK eSeeCloud Camera Bridge
-version: "1.0.0"
+version: "1.0.1"
 slug: ckk_eseecloud
 description: Local live streams from a CKK / eSeeCloud NVR into Home Assistant, powered by go2rtc
 url: https://github.com/Mack437/ha-ckk-eseecloud
 arch:
   - aarch64
   - amd64
-  - armv7
+init: false
 startup: services
 boot: auto
 host_network: true

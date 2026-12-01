@@ -1,5 +1,5 @@
-ARG BUILD_FROM
-FROM $BUILD_FROM
+ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
+FROM ${BUILD_FROM}
 
 ARG BUILD_ARCH
 ARG GO2RTC_VERSION=1.9.15
@@ -8,7 +8,6 @@ RUN apk add --no-cache python3 curl ca-certificates \
     && case "$BUILD_ARCH" in \
          amd64)   GARCH=amd64 ;; \
          aarch64) GARCH=arm64 ;; \
-         armv7)   GARCH=arm ;; \
          *) echo "Unsupported architecture: $BUILD_ARCH" && exit 1 ;; \
        esac \
     && curl -fsSL -o /usr/local/bin/go2rtc \
@@ -19,5 +18,11 @@ RUN apk add --no-cache python3 curl ca-certificates \
 COPY generate_config.py /generate_config.py
 COPY run.sh /run.sh
 RUN chmod +x /run.sh
+
+LABEL \
+    org.opencontainers.image.title="CKK eSeeCloud Camera Bridge" \
+    org.opencontainers.image.description="Local live streams from a CKK / eSeeCloud NVR into Home Assistant, powered by go2rtc" \
+    org.opencontainers.image.source="https://github.com/Mack437/ha-ckk-eseecloud" \
+    org.opencontainers.image.licenses="MIT"
 
 CMD ["/run.sh"]
