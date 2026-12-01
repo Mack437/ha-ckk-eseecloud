@@ -1,4 +1,4 @@
-ARG BUILD_FROM=ghcr.io/home-assistant/base:3.24
+ARG BUILD_FROM=alpine:3.21
 FROM ${BUILD_FROM}
 
 ARG BUILD_ARCH
