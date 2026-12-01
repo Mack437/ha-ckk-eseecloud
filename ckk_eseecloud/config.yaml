@@ -1,0 +1,36 @@
+name: CKK eSeeCloud Camera Bridge
+version: "1.0.0"
+slug: ckk_eseecloud
+description: Local live streams from a CKK / eSeeCloud NVR into Home Assistant, powered by go2rtc
+url: https://github.com/Mack437/ha-ckk-eseecloud
+arch:
+  - aarch64
+  - amd64
+  - armv7
+startup: services
+boot: auto
+host_network: true
+ingress: true
+ingress_port: 1985
+panel_icon: mdi:cctv
+panel_title: CKK Cameras
+options:
+  nvr_host: ""
+  username: admin
+  password: ""
+  channels: 4
+  quality: both
+  protocol: auto
+  api_port: 1985
+  rtsp_port: 8556
+  webrtc_port: 8557
+schema:
+  nvr_host: str
+  username: str
+  password: password
+  channels: int(1,16)
+  quality: list(main|sub|both)
+  protocol: list(auto|eseecloud|bubble|rtsp)
+  api_port: port
+  rtsp_port: port
+  webrtc_port: port
