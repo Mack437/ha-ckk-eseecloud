@@ -4,7 +4,7 @@ FROM ${BUILD_FROM}
 ARG BUILD_ARCH
 ARG GO2RTC_VERSION=1.9.15
 
-RUN apk add --no-cache python3 curl ca-certificates \
+RUN apk add --no-cache python3 curl ca-certificates ffmpeg \
     && case "$BUILD_ARCH" in \
          amd64)   GARCH=amd64 ;; \
          aarch64) GARCH=arm64 ;; \
