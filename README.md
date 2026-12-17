@@ -62,3 +62,38 @@ Repeat per channel (channel 2 = `livestream/21` and `ch=1`, and so on).
 ## License
 
 MIT. go2rtc is by [AlexxIT](https://github.com/AlexxIT/go2rtc) (MIT).
+
+## Recorded playback (v1.1.0)
+
+The add-on now also serves the NVR's recordings (they stay on the NVR;
+clips stream on demand) on `playback_port` (default 1986, LAN only —
+never port-forward it):
+
+- `GET /api/probe` — which playback route your firmware supports
+- `GET /api/recordings?ch=1&date=2026-12-16` — segments for a day
+- `GET /api/play.mp4?ch=1&begin=<unix>&end=<unix>` — MP4 clip stream
+
+On start it probes the NVR (netsdk search + `flv.cgi` time-window FLV)
+and logs the route: `netsdk-flv`, `flv-hourly` (search empty, hourly
+windows), or `none`. See PLAYBACK_NOTES.md for the protocol research
+and honest limits — this family has no documented playback API, so
+firmware decides. Seek granularity is the segment/hour; one playback
+at a time is recommended.
+
+### In Home Assistant's Media browser
+
+Copy `custom_components/ckk_playback` into your HA `config/custom_components/`,
+restart HA, then Settings → Devices & services → Add integration →
+**CKK NVR Recordings** (host = your HA IP, port 1986). Recordings appear
+under Media → CKK Recordings → Camera N → date → segment.
+
+Security dashboard button:
+
+```yaml
+type: button
+name: CKK Recordings
+icon: mdi:folder-play
+tap_action:
+  action: navigate
+  navigation_path: /media-browser/browser/ckk_playback
+```

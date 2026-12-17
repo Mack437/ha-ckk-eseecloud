@@ -91,3 +91,12 @@ to preview every stream and check stream health in the go2rtc web UI.
   the cameras point.
 - Recordings stay on the NVR's hard drive as before. This add-on only
   provides live streams and snapshots to Home Assistant.
+
+## Recorded playback
+
+v1.1.0 adds a playback service (`playback_enabled`, `playback_port`
+1986). It reuses the NVR login above, probes which recording route
+your firmware answers, and logs the result (`netsdk-flv`,
+`flv-hourly`, or `none`). Browse clips in HA's Media browser via the
+companion `ckk_playback` custom component (see repo README). Footage
+stays on the NVR and streams on demand; keep port 1986 LAN-only.

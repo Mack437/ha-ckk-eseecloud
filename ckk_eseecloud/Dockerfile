@@ -16,6 +16,7 @@ RUN apk add --no-cache python3 curl ca-certificates ffmpeg \
     && go2rtc --version
 
 COPY generate_config.py /generate_config.py
+COPY playback.py /playback.py
 COPY run.sh /run.sh
 RUN chmod +x /run.sh
 
