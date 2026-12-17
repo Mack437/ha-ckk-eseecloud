@@ -62,3 +62,55 @@ Footage stays on the NVR; nothing is copied except the clip being watched.
 Seek = pick a segment/hour; in-player seeking is limited (fragmented MP4
 stream, no index). One playback at a time recommended — NVR session caps
 also affect live streams.
+
+## v1.1.1 probe iteration (2026-12-16, after W1108 probe)
+
+On-device v1.1.0 result: `R.SearchRecord` 200 JSON, 0 segments;
+`Channel/IPCamInfo` 200 JSON (5,203 B); flv.cgi / bubble / ONVIF 404;
+KP2P 10000 open; DVRIP/RTSP closed. Route `none`, live unaffected.
+
+Deeper research corrections:
+
+- **The documented SearchRecord body differs from v1.1.0's.** The only
+  public client (aimsise/go2rtc-viewer `download-cli.js`, Tsukamoto XVR
+  FW 3.2.2.6F — note: not Juan, same API naming) sends Channel as
+  `"True"/"False"` strings (9 entries), Type as a name array
+  `["Timing","Motion","Alarm","Manual"]`, `PageSize:"1000"`,
+  `CurrentPage:"1"`, wrapped in `{DEV:"XVR", VER:"1.0",
+  API:"R.SearchRecord"}`. v1.1.0 sent JSON booleans + a Type dict and
+  no envelope — a plausible cause of 200-with-0-items. Even the
+  documented shape returns `ReadCnt:"0"`, `DataBasePath:"$"` on that
+  XVR despite a full HDD, so 0 may also be firmware behavior.
+- **flv.cgi full params** include `audio=54&mute=false&rnd=<random>`
+  on top of `u/p/mode=time/chn/begin/end`; still 404 on the XVR
+  (playback there is IE/OCX `dvr_ocx.OpenStream` only).
+- **Juan netsdk is REST-ish GETs** (ioBroker.eseecloud-local source):
+  `/netsdk/Channel/IPCamInfo`, `/netsdk/Channel`, `/netsdk/Stat`,
+  `/netsdk/Stat/IPC`, `/netsdk/Stream`, `/netsdk/Stream/Encode`,
+  `/netsdk/Channel/PTZ`. No recording/playback endpoint in that client.
+  Status endpoints from the XVR client: `POST /netsdk/Stat`,
+  `/netsdk/GetChannelDetail`, `/netsdk/R.SEARCH.Ipc`, `/login`.
+- **KP2P playback: no open-source prior art.** dooxlait/hiseeu-kp2p
+  (MIT) + ioBroker adapter implement live (cmd 30→31) and PTZ (20→21)
+  only; README: "Live view only: no playback of the NVR's recordings."
+  Protocol notes show settings JSON commands 80→81 / 150→151 ("same
+  JSON API as the EseeCloud app") — an unexplored surface where a
+  record-search command may exist, but no documented payload. RE scope
+  if HTTP stays dead: capture app↔NVR KP2P playback session on LAN
+  (owner's device/app), diff against live command set, implement
+  search+stream; days-scale, session-cap risk.
+- Esee CGI stills exist on some models:
+  `/cgi-bin/snapshot.cgi?chn=0&u=&p=` (iSpyConnect Esee list) — probe
+  uses it to tell "no cgi-bin at all" from "flv.cgi specifically absent".
+
+v1.1.1 probe: 9 SearchRecord variants (aimsise all/ch1/ch2 today,
+all yesterday, DEV=NVR, no-envelope strings, v1.1.0 bool-dict baseline,
+int-channel, unix-times), each logging status + segment count +
+redacted response structure (keys, RetCode/RetDetail/ReadCnt/
+DataBasePath; serial/UID/password-shaped values and non-LAN IPs
+redacted). Plus Juan REST reads, `/netsdk/` root, a bogus
+`/netsdk/R.DoesNotExistXYZ` control (catch-all-200 check),
+GetChannelDetail / R.SEARCH.Ipc / login, snapshot.cgi, and flv.cgi
+full-param chn0/chn1 + root-path variants. A variant finding segments
+becomes the recordings search shape; route can now be
+`netsdk-search-only` (segments browsable, play still needs FLV/KP2P).

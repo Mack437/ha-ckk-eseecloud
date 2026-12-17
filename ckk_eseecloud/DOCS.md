@@ -94,7 +94,7 @@ to preview every stream and check stream health in the go2rtc web UI.
 
 ## Recorded playback
 
-v1.1.0 adds a playback service (`playback_enabled`, `playback_port`
+v1.1.1 probe-first playback service (v1.1.0 added it) (`playback_enabled`, `playback_port`
 1986). It reuses the NVR login above, probes which recording route
 your firmware answers, and logs the result (`netsdk-flv`,
 `flv-hourly`, or `none`). Browse clips in HA's Media browser via the

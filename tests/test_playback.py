@@ -32,12 +32,49 @@ def test_parse():
 
 
 def test_search_body():
+    # Default = aimsise documented shape: string booleans, Type name
+    # array, DEV/VER/API envelope, PageSize/CurrentPage strings.
     body = json.loads(pb.search_record_body(
         3, datetime(2026, 12, 16), datetime(2026, 12, 16, 23, 59, 59)))
     param = body["Parameter"]
-    assert param["Channel"][2] is True and sum(param["Channel"]) == 1
+    assert body["API"] == "R.SearchRecord" and body["VER"] == "1.0"
+    assert param["Channel"][2] == "True"
+    assert param["Channel"].count("True") == 1
+    assert len(param["Channel"]) == 9
+    assert param["Type"] == ["Timing", "Motion", "Alarm", "Manual"]
+    assert param["PageSize"] == "1000" and param["CurrentPage"] == "1"
     assert param["BeginTime"] == "2026-12-16 00:00:00"
-    assert "Reload" not in body["Parameter"]
+    assert "Reload" not in param
+
+
+def test_search_variants():
+    b, e = datetime(2026, 12, 16), datetime(2026, 12, 16, 23, 59, 59)
+    allch = json.loads(pb.search_body_variant("aimsise", None, b, e))
+    assert allch["Parameter"]["Channel"].count("True") == 9
+    assert json.loads(pb.search_body_variant(
+        "aimsise-nvr", 1, b, e))["DEV"] == "NVR"
+    assert "DEV" not in json.loads(pb.search_body_variant(
+        "strings-noenvelope", 1, b, e))
+    old = json.loads(pb.search_body_variant("bool-dict", 1, b, e))
+    assert old["Parameter"]["Channel"][0] is True
+    assert old["Parameter"]["Type"]["Timing"] is True
+    assert json.loads(pb.search_body_variant(
+        "int-channel", 2, b, e))["Parameter"]["Channel"] == 1
+    unix = json.loads(pb.search_body_variant("unix-times", None, b, e))
+    assert isinstance(unix["Parameter"]["BeginTime"], int)
+
+
+def test_summarize_redacts():
+    payload = json.dumps({
+        "RetCode": "0", "RetDetail": "Search Success!", "ReadCnt": "0",
+        "DataBasePath": "$", "SerialNumber": "ABCDEF0123456789ABCDEF01",
+        "Password": "hunter2", "Item": [],
+        "CamIP": "192.168.0.31", "CloudIP": "203.0.113.9"})
+    out = json.dumps(pb.summarize_json(payload))
+    assert "Search Success!" in out and "ReadCnt" in out
+    assert "hunter2" not in out and "ABCDEF0123456789" not in out
+    assert "192.168.0.31" in out and "203.0.113.9" not in out
+    assert pb.summarize_json(b"<html>") == {"json": False}
 
 
 def test_flv_url():

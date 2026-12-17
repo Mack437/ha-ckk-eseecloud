@@ -35,6 +35,7 @@ HTTP API (playback_port, default 1986, LAN only):
 import base64
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -100,20 +101,67 @@ class Nvr:
 
 # ---------- netsdk request/response shaping (unit-tested) ----------
 
+RECORD_TYPES = ["Timing", "Motion", "Alarm", "Manual"]
+
+
+def _fmt(dt):
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def search_body_variant(variant, channel_1based, begin_dt, end_dt,
+                        max_channels=10):
+    """Build an R.SearchRecord body in one of the documented shapes.
+
+    v1.1.0 sent boolean Channel + dict Type and got 200/0 segments on the
+    W1108. The only public client documenting this API
+    (aimsise/go2rtc-viewer, Tsukamoto XVR) uses "True"/"False" strings,
+    Type as a name array, PageSize/CurrentPage strings, and a
+    DEV/VER/API envelope -- so probe every plausible combination.
+    channel_1based=None means all channels.
+    """
+    n = max_channels
+    idx = None if channel_1based is None else channel_1based - 1
+    if variant in ("aimsise", "aimsise-nvr", "strings-noenvelope"):
+        channel = ["True" if idx is None or i == idx else "False"
+                   for i in range(9)]
+        param = {"Channel": channel, "Type": RECORD_TYPES[:],
+                 "BeginTime": _fmt(begin_dt), "EndTime": _fmt(end_dt),
+                 "PageSize": "1000", "CurrentPage": "1"}
+        if variant == "strings-noenvelope":
+            return json.dumps({"Parameter": param})
+        return json.dumps({
+            "DEV": "NVR" if variant == "aimsise-nvr" else "XVR",
+            "VER": "1.0", "API": "R.SearchRecord", "Parameter": param})
+    if variant == "bool-dict":  # v1.1.0 shape, kept as baseline
+        channel = [idx is None or i == idx for i in range(n)]
+        return json.dumps({"Parameter": {
+            "Channel": channel, "BeginTime": _fmt(begin_dt),
+            "EndTime": _fmt(end_dt),
+            "Type": {t: True for t in RECORD_TYPES}}})
+    if variant == "int-channel":
+        return json.dumps({"Parameter": {
+            "Channel": 0 if idx is None else idx,
+            "BeginTime": _fmt(begin_dt), "EndTime": _fmt(end_dt),
+            "Type": 15, "PageSize": 1000, "CurrentPage": 1}})
+    if variant == "unix-times":
+        channel = ["True" if idx is None or i == idx else "False"
+                   for i in range(9)]
+        return json.dumps({"DEV": "XVR", "VER": "1.0",
+                           "API": "R.SearchRecord", "Parameter": {
+                               "Channel": channel, "Type": RECORD_TYPES[:],
+                               "BeginTime": int(begin_dt.timestamp()),
+                               "EndTime": int(end_dt.timestamp()),
+                               "PageSize": "1000", "CurrentPage": "1"}})
+    raise ValueError(f"unknown search variant {variant}")
+
+
+# Winning variant from the last probe; recordings use it directly.
+SEARCH_VARIANT = "aimsise"
+
+
 def search_record_body(channel_1based, begin_dt, end_dt, max_channels=10):
-    """R.SearchRecord body. Channel is a boolean array, times full strings."""
-    channels = [False] * max_channels
-    if 1 <= channel_1based <= max_channels:
-        channels[channel_1based - 1] = True
-    return json.dumps({
-        "Parameter": {
-            "Channel": channels,
-            "BeginTime": begin_dt.strftime("%Y-%m-%d %H:%M:%S"),
-            "EndTime": end_dt.strftime("%Y-%m-%d %H:%M:%S"),
-            "Type": {"Timing": True, "Motion": True,
-                     "Alarm": True, "Manual": True},
-        }
-    })
+    return search_body_variant(SEARCH_VARIANT, channel_1based,
+                               begin_dt, end_dt, max_channels)
 
 
 TYPE_NAMES = {1: "timing", 2: "motion", 4: "alarm", 8: "manual"}
@@ -174,6 +222,7 @@ def flv_url(nvr, channel_1based, begin_unix, end_unix):
         f"?u={quote(nvr.username, safe='')}&p={quote(nvr.password, safe='')}"
         f"&mode=time&chn={channel_1based - 1}"
         f"&begin={int(begin_unix)}&end={int(end_unix)}"
+        f"&audio=54&mute=false&rnd=123456789"
     )
 
 
@@ -191,6 +240,59 @@ def hourly_segments(channel_1based, day):
             "source": "synthetic-hourly",
         })
     return out
+
+
+
+# ---------- response structure summary (safe to log) ----------
+
+_SENSITIVE_KEY = re.compile(
+    r"(pass|pwd|token|secret|serial|uid|mac|uuid|cloud.?id|auth)", re.I)
+_LONG_HEX = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _redact(value):
+    """Short non-sensitive excerpt of a scalar; redact serial-like data."""
+    text = str(value)[:80]
+    text = _LONG_HEX.sub("<hex>", text)
+    # Keep LAN IPs (useful, already known); redact anything else.
+    def _ip(m):
+        ip = m.group(0)
+        return ip if ip.startswith(("192.168.", "10.", "172.")) else "<ip>"
+    return _IPV4.sub(_ip, text)
+
+
+def summarize_json(data, depth=0):
+    """Structure of a JSON response: keys, counts, safe scalar excerpts.
+
+    Never includes values of sensitive-looking keys. Dates/counts/result
+    strings are kept -- they are what distinguishes a real search reply
+    (RetCode/ReadCnt/DataBasePath) from a generic success stub.
+    """
+    try:
+        obj = json.loads(data) if isinstance(data, (bytes, str)) else data
+    except (ValueError, TypeError):
+        return {"json": False}
+    def walk(o, d):
+        if isinstance(o, dict):
+            out = {}
+            for k, v in list(o.items())[:24]:
+                if _SENSITIVE_KEY.search(str(k)):
+                    out[str(k)] = "<redacted>"
+                elif isinstance(v, (dict, list)) and d < 2:
+                    out[str(k)] = walk(v, d + 1)
+                elif isinstance(v, list):
+                    out[str(k)] = f"<list {len(v)}>"
+                elif isinstance(v, dict):
+                    out[str(k)] = f"<dict {len(v)} keys>"
+                else:
+                    out[str(k)] = _redact(v)
+            return out
+        if isinstance(o, list):
+            return {"_list_len": len(o),
+                    "_first": walk(o[0], d + 1) if o and d < 2 else None}
+        return _redact(o)
+    return {"json": True, "shape": walk(obj, depth)}
 
 
 # ---------- probe ----------
@@ -214,53 +316,134 @@ def classify(status, headers, body):
     }
 
 
-def run_probe(nvr):
-    """Test candidate playback endpoints. Logs no credentials/URLs with creds."""
-    now = datetime.now()
-    begin = now - timedelta(hours=2)
-    results = {}
-
-    body = search_record_body(1, begin, now, max(10, nvr.channels))
+def _probe_search(nvr, name, variant, channel, begin, end):
+    body = search_body_variant(variant, channel, begin, end,
+                               max(10, nvr.channels))
     status, headers, data = nvr.request(
         "POST", "/netsdk/R.SearchRecord", body=body)
     info = classify(status, headers, data)
-    info["segments_found"] = len(parse_search_record(data, 1))
-    results["netsdk_search"] = info
+    info["variant"] = variant
+    info["channel"] = channel
+    info["window"] = f"{begin:%Y-%m-%d %H:%M}..{end:%Y-%m-%d %H:%M}"
+    info["segments_found"] = len(parse_search_record(data))
+    info.update(summarize_json(data))
+    return info
 
-    status, headers, data = nvr.request(
-        "GET", "/netsdk/Channel/IPCamInfo", read_limit=65536)
-    results["netsdk_ipcaminfo"] = classify(status, headers, data)
 
-    # flv.cgi: ask for a 60s window an hour ago; sample only the head.
+def run_probe(nvr):
+    """Test candidate playback endpoints. Logs no credentials/URLs with creds.
+
+    v1.1.1: SearchRecord body variants (the v1.1.0 boolean/dict shape got
+    200 + 0 segments), today+yesterday, all-channel + ch1/ch2, a bogus
+    netsdk control path (is every /netsdk/* a generic 200 stub?), the
+    Juan REST netsdk reads, snapshot/view CGI presence, and flv.cgi
+    parameter variants. Each result carries status + segment count +
+    redacted response structure.
+    """
+    global SEARCH_VARIANT
+    now = datetime.now()
+    today0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    yday0 = today0 - timedelta(days=1)
+    results = {}
+
+    searches = [
+        ("search_aimsise_all_today", "aimsise", None, today0, now),
+        ("search_aimsise_ch1_today", "aimsise", 1, today0, now),
+        ("search_aimsise_ch2_today", "aimsise", 2, today0, now),
+        ("search_aimsise_all_yesterday", "aimsise", None,
+         yday0, yday0 + timedelta(days=1) - timedelta(seconds=1)),
+        ("search_aimsise_nvr_all_today", "aimsise-nvr", None, today0, now),
+        ("search_strings_noenvelope", "strings-noenvelope", None,
+         today0, now),
+        ("search_bool_dict_baseline", "bool-dict", 1, today0, now),
+        ("search_int_channel", "int-channel", 1, today0, now),
+        ("search_unix_times", "unix-times", None, today0, now),
+    ]
+    best = None
+    for name, variant, ch, begin, end in searches:
+        info = _probe_search(nvr, name, variant, ch, begin, end)
+        results[name] = info
+        if info["segments_found"] and (
+                best is None
+                or info["segments_found"] > best[1]["segments_found"]):
+            best = (variant, info)
+        if best and variant == "aimsise" and info["segments_found"]:
+            break  # documented shape works; stop hammering variants
+    if best:
+        SEARCH_VARIANT = best[0]
+    results["search_winner"] = {
+        "variant": SEARCH_VARIANT if best else None,
+        "segments_found": best[1]["segments_found"] if best else 0}
+
+    # Juan REST netsdk reads + controls. Bogus path distinguishes a real
+    # API from a catch-all 200 handler.
+    for name, method, path in (
+        ("netsdk_ipcaminfo", "GET", "/netsdk/Channel/IPCamInfo"),
+        ("netsdk_channel", "GET", "/netsdk/Channel"),
+        ("netsdk_stat", "GET", "/netsdk/Stat"),
+        ("netsdk_stat_ipc", "GET", "/netsdk/Stat/IPC"),
+        ("netsdk_stream", "GET", "/netsdk/Stream"),
+        ("netsdk_getchanneldetail", "POST", "/netsdk/GetChannelDetail"),
+        ("netsdk_r_search_ipc", "POST", "/netsdk/R.SEARCH.Ipc"),
+        ("netsdk_root", "GET", "/netsdk/"),
+        ("netsdk_bogus_control", "GET", "/netsdk/R.DoesNotExistXYZ"),
+        ("login_page", "GET", "/login"),
+    ):
+        status, headers, data = nvr.request(
+            method, path, body="{}" if method == "POST" else None,
+            read_limit=65536)
+        info = classify(status, headers, data)
+        info.update(summarize_json(data))
+        results[name] = info
+
+    # CGI presence + flv variants. Creds in query per vendor shape;
+    # paths are never logged.
     b = int((now - timedelta(hours=1)).timestamp())
-    path = (f"/cgi-bin/flv.cgi?u={quote(nvr.username, safe='')}"
-            f"&p={quote(nvr.password, safe='')}&mode=time&chn=0"
-            f"&begin={b}&end={b + 60}")
-    status, headers, data = nvr.request("GET", path, read_limit=65536)
-    results["flv_cgi"] = classify(status, headers, data)
-
-    for name, path in (
+    u = quote(nvr.username, safe="")
+    pw = quote(nvr.password, safe="")
+    cgi = [
+        ("snapshot_cgi",
+         f"/cgi-bin/snapshot.cgi?chn=0&u={u}&p={pw}"),
+        ("flv_cgi",  # aimsise full parameter set
+         f"/cgi-bin/flv.cgi?u={u}&p={pw}&mode=time&chn=0"
+         f"&begin={b}&end={b + 60}&audio=54&mute=false&rnd=123456789"),
+        ("flv_cgi_chn1",
+         f"/cgi-bin/flv.cgi?u={u}&p={pw}&mode=time&chn=1"
+         f"&begin={b}&end={b + 60}&audio=54&mute=false&rnd=123456789"),
+        ("flv_cgi_root",
+         f"/flv.cgi?u={u}&p={pw}&mode=time&chn=0"
+         f"&begin={b}&end={b + 60}"),
         ("bubble_playback", f"/bubble/playback?ch=0&begin={b}&end={b + 60}"),
         ("onvif_device", "/onvif/device_service"),
-    ):
-        status, headers, data = nvr.request("GET", path, read_limit=16384)
-        results[name] = classify(status, headers, data)
+    ]
+    for name, path in cgi:
+        status, headers, data = nvr.request("GET", path, read_limit=65536)
+        info = classify(status, headers, data)
+        info["looks_like_jpeg"] = data[:2] == b"\xff\xd8"
+        results[name] = info
 
     for name, port in (("kp2p_10000", 10000), ("dvrip_34567", 34567),
                        ("rtsp_554", 554)):
         results[name] = {"tcp_open": tcp_open(nvr.host, port)}
 
-    route = "none"
-    if results["flv_cgi"].get("looks_like_flv") or (
-            results["flv_cgi"].get("status") == 200
-            and results["flv_cgi"].get("bytes_sampled", 0) > 1024):
-        route = "netsdk-flv" if results["netsdk_search"]["segments_found"] \
-            else "flv-hourly"
+    flv_ok = any(results[k].get("looks_like_flv") or (
+        results[k].get("status") == 200
+        and results[k].get("bytes_sampled", 0) > 1024)
+        for k in ("flv_cgi", "flv_cgi_chn1", "flv_cgi_root"))
+    if best and flv_ok:
+        route = "netsdk-flv"
+    elif flv_ok:
+        route = "flv-hourly"
+    elif best:
+        route = "netsdk-search-only"
+    else:
+        route = "none"
     summary = {"host": nvr.host, "probed_at": int(time.time()),
-               "route": route, "results": results}
+               "route": route, "search_variant": SEARCH_VARIANT,
+               "results": results}
     for name, info in results.items():
         log(f"probe {name}: {info}")
-    log(f"playback route: {route}")
+    log(f"playback route: {route} (search variant: {SEARCH_VARIANT})")
     try:
         with open(PROBE_PATH, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
