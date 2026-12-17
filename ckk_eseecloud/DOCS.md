@@ -94,9 +94,10 @@ to preview every stream and check stream health in the go2rtc web UI.
 
 ## Recorded playback
 
-v1.1.1 probe-first playback service (v1.1.0 added it) (`playback_enabled`, `playback_port`
-1986). It reuses the NVR login above, probes which recording route
-your firmware answers, and logs the result (`netsdk-flv`,
-`flv-hourly`, or `none`). Browse clips in HA's Media browser via the
+v1.2.0 probe-first playback service (v1.1.0 added it) (`playback_enabled`, `playback_port`
+1986, `kp2p_port` 10000). It reuses the NVR login above, probes which recording route
+your firmware answers — netsdk/FLV over HTTP, then KP2P settings-JSON
+record-search candidates over one read-only session — and logs the
+result (`netsdk-flv`, `flv-hourly`, `kp2p-search`, or `none`). Browse clips in HA's Media browser via the
 companion `ckk_playback` custom component (see repo README). Footage
 stays on the NVR and streams on demand; keep port 1986 LAN-only.

@@ -114,3 +114,47 @@ GetChannelDetail / R.SEARCH.Ipc / login, snapshot.cgi, and flv.cgi
 full-param chn0/chn1 + root-path variants. A variant finding segments
 becomes the recordings search shape; route can now be
 `netsdk-search-only` (segments browsable, play still needs FLV/KP2P).
+
+## v1.2.0 KP2P settings-command probe (2026-12-17)
+
+W1108 on-device v1.1.1 result: all 9 SearchRecord variants
+`RetCode:"-1"`, `RetDetail:"Search Failed!"`, `DataBasePath:"$"`;
+flv.cgi 404. HTTP route conclusively dead on this firmware. Owner
+approved probing KP2P settings commands.
+
+Protocol (open-source prior art, all MIT): KP2P = WebSocket :10000
+(Title-Case upgrade headers — parser is case-sensitive), ARQ prefix
+framing (`cefaeffe` + len), IOT header (magic `abbccdde`, PING 17 /
+PONG 18 / DATA 19 / OPEN 20->21 / DATA_PRIOR 43), API header (magic
+`KP2P`, tick, cmd, result, payload len). Login cmd 10->11: username +
+password as 32-byte zero-padded AES-128-ECB fields under the fixed
+firmware key. Live 30->31, PTZ 20->21, settings SETUP 80->81 (u32 len
++ JSON in 2052-byte block) / SETUP2 150->151 (36-byte header, len at
+32). App settings envelope for an NVR: `{DEV:"XVR", Version:"1.0.0",
+API:"<path>", Method:"Get"/"Set", Parameter:{...},
+Authorization:{UserName, Type:"Basic",
+Digest:base64("<path>:<user>:<pass>")}}`, paths like `$.Stream.Ircut`,
+`G.*` (dooxlait/hiseeu-kp2p `--setup`). Standalone-camera V2 form uses
+`R/LightManCtrl`-style keys (levvy0g/hiseeu-c90-unchained); its
+AUTH3/salted-MD5 login is for monopoly=1 cameras, not NVR kits.
+No prior art for record search/playback over KP2P anywhere.
+
+v1.2.0 probe (`run_kp2p_probe` in playback.py, stdlib socket + WS
+framing + pure-Python AES): ONE session, login with stored creds,
+Method-Get only, hard caps (11 candidates, 4 s each, 60 s total),
+stop on session/login refusal, no live request, clean disconnect.
+Candidates: sanity `$.Stream.Ircut` (documented read; proves the
+settings channel answers), then record-search paths from documented
+naming — `R.SearchRecord` (aimsise Parameter, simple Parameter,
+SETUP2 transport, no-Authorization), `$.Record.SearchRecord`,
+`$.Playback.SearchRecord`, `R/SearchRecord`, `$.Record.Search`,
+`$.Storage.SearchRecord`, `R.RecordSearch` — channel 1, yesterday
+window. Each logs cmd/api/result/bytes/segments + redacted structure.
+Segments found -> route `kp2p-search`, winner wired into
+`/api/recordings`; play stream still needs a playback command
+(unknown — not guessed). All-unknown/error -> route stays `none`;
+next step is capture-based RE: LAN capture of an EseeCloud-app
+playback session against the owner's NVR, diff API cmds/JSON vs the
+live/settings set, implement search+stream. Days-scale; session-cap
+risk; app may relay via cloud even on LAN (observed on standalone
+cameras), which would make capture harder.

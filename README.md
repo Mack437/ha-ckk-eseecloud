@@ -63,7 +63,7 @@ Repeat per channel (channel 2 = `livestream/21` and `ch=1`, and so on).
 
 MIT. go2rtc is by [AlexxIT](https://github.com/AlexxIT/go2rtc) (MIT).
 
-## Recorded playback (v1.1.1)
+## Recorded playback (v1.2.0)
 
 The add-on now also serves the NVR's recordings (they stay on the NVR;
 clips stream on demand) on `playback_port` (default 1986, LAN only —

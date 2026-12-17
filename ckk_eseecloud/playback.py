@@ -72,6 +72,7 @@ class Nvr:
         self.password = str(opts.get("password", ""))
         self.channels = int(opts.get("channels", 4))
         self.http_port = int(opts.get("nvr_http_port", 80))
+        self.kp2p_port = int(opts.get("kp2p_port", 10000))
 
     def auth_header(self):
         token = base64.b64encode(
@@ -295,6 +296,563 @@ def summarize_json(data, depth=0):
     return {"json": True, "shape": walk(obj, depth)}
 
 
+# ---------- KP2P settings-command probe (v1.2.0) ----------
+#
+# KP2P (Juan/ESeeCloud, WebSocket port 10000) is the protocol the
+# EseeCloud app speaks. Open-source prior art (dooxlait/hiseeu-kp2p MIT,
+# levvy0g/hiseeu-c90-unchained MIT, ioBroker.eseecloud-local) implements
+# live (API cmd 30->31), PTZ (20->21) and settings JSON (SETUP 80->81,
+# SETUP2 150->151) only -- no playback. The settings envelope the app
+# uses for an NVR is {DEV:"XVR", Version:"1.0.0", API:"<path>",
+# Method:"Get"/"Set", Parameter:{...}, Authorization:{UserName,
+# Type:"Basic", Digest:base64("<path>:<user>:<pass>")}} with paths like
+# "$.Stream.Ircut" / "G.xxx"; the netsdk HTTP API names the recording
+# search "R.SearchRecord". This probe tries a bounded, evidence-based
+# candidate list of record-search paths in that envelope over ONE
+# authenticated session. It never requests live video, never writes
+# settings (Method Get only), and stops on auth/session refusal so it
+# cannot fight go2rtc's live sessions for slots.
+
+import hashlib
+import struct
+
+KP2P_ARQ_OPEN = bytes.fromhex("d9ffcc028c38eed2d199ac6026947fae")
+KP2P_ARQ_OPEN_RES = bytes.fromhex("96d5390d12fcbe8f4790d932ccd849f3")
+KP2P_ARQ_PREFIX = bytes.fromhex("cefaeffe")
+KP2P_IOT_MAGIC = bytes.fromhex("abbccdde")
+KP2P_API_MAGIC = 0x4B503250
+KP2P_IOT = {"PING": 17, "PONG": 18, "DATA": 19, "OPEN_REQ": 20,
+            "OPEN_RES": 21, "DATA_PRIOR": 43}
+KP2P_CMD = {"AUTH_REQ": 10, "AUTH_RSP": 11, "SETUP_REQ": 80,
+            "SETUP_RSP": 81, "SETUP2_REQ": 150, "SETUP2_RSP": 151}
+# Fixed firmware key encrypting KP2P login fields (same on every device;
+# published in dooxlait/hiseeu-kp2p). Not a user credential.
+_KP2P_AES_KEY = b"~!JUAN*&Vision-="
+
+
+def _aes_sbox():
+    # Generate the AES S-box (GF(2^8) inverse + affine transform).
+    p = q = 1
+    sbox = [0] * 256
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        q ^= 0x09 if q & 0x80 else 0
+        x = q
+        s = q
+        for _ in range(4):
+            x = ((x << 1) | (x >> 7)) & 0xFF
+            s ^= x
+        sbox[p] = (s ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+_AES_SBOX = _aes_sbox()
+_AES_RCON = [1, 2, 4, 8, 16, 32, 64, 128, 27, 54]
+
+
+def aes128_ecb_encrypt(key, data):
+    """Pure-Python AES-128 ECB encrypt (stdlib has no AES; login only)."""
+    assert len(key) == 16 and len(data) % 16 == 0
+    # Key expansion to 44 words.
+    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    for i in range(4, 44):
+        t = list(w[i - 1])
+        if i % 4 == 0:
+            t = [_AES_SBOX[t[1]] ^ _AES_RCON[i // 4 - 1],
+                 _AES_SBOX[t[2]], _AES_SBOX[t[3]], _AES_SBOX[t[0]]]
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+
+    def xtime(a):
+        return ((a << 1) ^ (0x1B if a & 0x80 else 0)) & 0xFF
+
+    out = bytearray()
+    for off in range(0, len(data), 16):
+        s = [[data[off + c * 4 + r] for c in range(4)] for r in range(4)]
+        def add_round(rnd):
+            for c in range(4):
+                for r in range(4):
+                    s[r][c] ^= w[rnd * 4 + c][r]
+        add_round(0)
+        for rnd in range(1, 11):
+            s = [[_AES_SBOX[s[r][c]] for c in range(4)] for r in range(4)]
+            s = [s[r][r:] + s[r][:r] for r in range(4)]  # ShiftRows
+            if rnd < 10:  # MixColumns
+                for c in range(4):
+                    a = [s[r][c] for r in range(4)]
+                    s[0][c] = xtime(a[0]) ^ xtime(a[1]) ^ a[1] ^ a[2] ^ a[3]
+                    s[1][c] = a[0] ^ xtime(a[1]) ^ xtime(a[2]) ^ a[2] ^ a[3]
+                    s[2][c] = a[0] ^ a[1] ^ xtime(a[2]) ^ xtime(a[3]) ^ a[3]
+                    s[3][c] = xtime(a[0]) ^ a[0] ^ a[1] ^ a[2] ^ xtime(a[3])
+            add_round(rnd)
+        for c in range(4):
+            for r in range(4):
+                out.append(s[r][c])
+    return bytes(out)
+
+
+def kp2p_aes_field(text):
+    """Login field: 32-byte zero-padded, AES-128-ECB, no padding."""
+    plain = str(text).encode()[:31].ljust(32, b"\x00")
+    return aes128_ecb_encrypt(_KP2P_AES_KEY, plain)
+
+
+# --- minimal WebSocket (RFC 6455) client framing, stdlib only ---
+
+def ws_encode_frame(payload, opcode=2, mask_key=None):
+    """Encode one WS frame. Clients must mask; servers must not."""
+    header = bytearray([0x80 | opcode])
+    mask_bit = 0x80 if mask_key else 0
+    n = len(payload)
+    if n < 126:
+        header.append(mask_bit | n)
+    elif n < 65536:
+        header.append(mask_bit | 126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(mask_bit | 127)
+        header += struct.pack(">Q", n)
+    if mask_key:
+        header += mask_key
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + payload
+
+
+def ws_parse_frame(buf):
+    """Parse one WS frame -> (fin, opcode, payload, consumed) or None."""
+    if len(buf) < 2:
+        return None
+    fin = bool(buf[0] & 0x80)
+    opcode = buf[0] & 0x0F
+    masked = bool(buf[1] & 0x80)
+    n = buf[1] & 0x7F
+    pos = 2
+    if n == 126:
+        if len(buf) < pos + 2:
+            return None
+        n = struct.unpack(">H", buf[pos:pos + 2])[0]
+        pos += 2
+    elif n == 127:
+        if len(buf) < pos + 8:
+            return None
+        n = struct.unpack(">Q", buf[pos:pos + 8])[0]
+        pos += 8
+    mask = None
+    if masked:
+        if len(buf) < pos + 4:
+            return None
+        mask = buf[pos:pos + 4]
+        pos += 4
+    if len(buf) < pos + n:
+        return None
+    payload = bytes(buf[pos:pos + n])
+    if mask:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return fin, opcode, payload, pos + n
+
+
+def kp2p_iot_packet(cmd, sid, payload=b""):
+    h = bytearray(32)
+    h[0:4] = KP2P_IOT_MAGIC
+    h[4] = cmd
+    h[11] = 1
+    struct.pack_into("<I", h, 16, sid)
+    struct.pack_into("<I", h, 28, len(payload))
+    return bytes(h) + payload
+
+
+def kp2p_api_packet(cmd, tick, payload, result=0):
+    h = bytearray(24)
+    struct.pack_into("<IIIIII", h, 0, KP2P_API_MAGIC, 1, tick, cmd,
+                     result & 0xFFFFFFFF, len(payload))
+    return bytes(h) + payload
+
+
+def kp2p_setup_payload(cmd, text):
+    """SETUP (80): u32 len + JSON in a 2052-byte block.
+    SETUP2 (150): 36-byte header, len at offset 32, then JSON."""
+    body = text.encode()
+    if cmd == KP2P_CMD["SETUP_REQ"]:
+        p = bytearray(2052)
+        struct.pack_into("<I", p, 0, min(len(body), 2047))
+        p[4:4 + min(len(body), 2047)] = body[:2047]
+        return bytes(p)
+    p = bytearray(36)
+    struct.pack_into("<I", p, 32, len(body))
+    return bytes(p) + body
+
+
+def kp2p_setup_response_text(cmd, payload):
+    off = 4 if cmd == KP2P_CMD["SETUP_RSP"] else 36
+    if len(payload) < off:
+        return ""
+    n = struct.unpack_from("<I", payload, off - 4)[0]
+    return payload[off:off + n].decode("utf-8", "replace").rstrip("\x00")
+
+
+def kp2p_envelope(nvr, api_path, parameter=None, method="Get", auth=True):
+    """EseeCloud-app settings envelope (dooxlait --setup format)."""
+    req = {"DEV": "XVR", "Version": "1.0.0", "API": api_path,
+           "Method": method}
+    if parameter is not None:
+        req["Parameter"] = parameter
+    if auth:
+        digest = base64.b64encode(
+            f"{api_path}:{nvr.username}:{nvr.password}".encode()).decode()
+        req["Authorization"] = {"UserName": nvr.username, "Type": "Basic",
+                                "Digest": digest}
+    return req
+
+
+def kp2p_candidates(nvr, begin_dt, end_dt):
+    """Bounded record-search candidates (name, api_cmd, request dict).
+
+    Naming evidence: netsdk "R.SearchRecord"; app paths "$.Stream.Ircut",
+    "G.*"; V2 keys "R/LightManCtrl". Parameter = the documented aimsise
+    SearchRecord Parameter (channel 1, yesterday window) or a simple
+    channel/time shape. Sanity candidate first: a documented read path
+    proving the settings channel itself answers.
+    """
+    aimsise = json.loads(search_body_variant(
+        "aimsise", 1, begin_dt, end_dt))["Parameter"]
+    simple = {"Channel": 0, "BeginTime": _fmt(begin_dt),
+              "EndTime": _fmt(end_dt)}
+    S, S2 = KP2P_CMD["SETUP_REQ"], KP2P_CMD["SETUP2_REQ"]
+    cands = [
+        ("sanity_stream_ircut", S,
+         kp2p_envelope(nvr, "$.Stream.Ircut")),
+        ("r_searchrecord", S,
+         kp2p_envelope(nvr, "R.SearchRecord", aimsise)),
+        ("r_searchrecord_simple", S,
+         kp2p_envelope(nvr, "R.SearchRecord", simple)),
+        ("record_searchrecord", S,
+         kp2p_envelope(nvr, "$.Record.SearchRecord", aimsise)),
+        ("playback_searchrecord", S,
+         kp2p_envelope(nvr, "$.Playback.SearchRecord", aimsise)),
+        ("r_slash_searchrecord", S,
+         kp2p_envelope(nvr, "R/SearchRecord", aimsise)),
+        ("record_search", S,
+         kp2p_envelope(nvr, "$.Record.Search", simple)),
+        ("storage_searchrecord", S,
+         kp2p_envelope(nvr, "$.Storage.SearchRecord", aimsise)),
+        ("r_recordsearch", S,
+         kp2p_envelope(nvr, "R.RecordSearch", aimsise)),
+        ("r_searchrecord_setup2", S2,
+         kp2p_envelope(nvr, "R.SearchRecord", aimsise)),
+        ("r_searchrecord_noauth", S,
+         kp2p_envelope(nvr, "R.SearchRecord", aimsise, auth=False)),
+    ]
+    return cands[:20]  # hard cap, no fuzzing
+
+
+def parse_kp2p_segments(text, channel_1based=None):
+    """Segments from a settings JSON reply, tolerant of nesting/shapes."""
+    segs = parse_search_record(text, channel_1based)
+    if segs:
+        for s in segs:
+            s["source"] = "kp2p"
+        return segs
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    found = []
+
+    def ts(v):
+        if isinstance(v, (int, float)) and v > 1_000_000_000:
+            return int(v // 1000) if v > 10_000_000_000 else int(v)
+        if isinstance(v, str):
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+                try:
+                    return int(datetime.strptime(v, fmt).timestamp())
+                except ValueError:
+                    pass
+        return 0
+
+    def walk(o):
+        if isinstance(o, dict):
+            begin = end = 0
+            for k, v in o.items():
+                lk = str(k).lower()
+                if any(t in lk for t in ("begin", "start")):
+                    begin = begin or ts(v)
+                elif "end" in lk:
+                    end = end or ts(v)
+            if begin and end > begin:
+                ch = o.get("Channel", o.get("channel", 0))
+                try:
+                    ch = int(ch) + 1
+                except (TypeError, ValueError):
+                    ch = channel_1based or 1
+                if not channel_1based or ch == channel_1based:
+                    found.append({"channel": ch, "begin": begin, "end": end,
+                                  "type": "record", "source": "kp2p"})
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(obj)
+    found.sort(key=lambda s: s["begin"])
+    return found
+
+
+class Kp2pError(Exception):
+    pass
+
+
+class Kp2pSession:
+    """One KP2P session: WS upgrade, ARQ handshake, IOT open, AES login.
+
+    Short timeouts throughout; caller bounds total probe time. Raises
+    Kp2pError with a credential-free message on any refusal.
+    """
+
+    def __init__(self, host, port, username, password, timeout=5.0):
+        self.host, self.port = host, port
+        self.username, self.password = username, password
+        self.timeout = timeout
+        self.sid = 1 + (int(time.time() * 1000) % 9999)
+        self.tick = 0
+        self.sock = None
+        self.buf = b""
+        self.frag = None
+
+    def _send_ws(self, payload):
+        self.sock.sendall(ws_encode_frame(payload, mask_key=os.urandom(4)))
+
+    def _send_raw(self, buf):
+        # ARQ framing: prefix message, then payload message.
+        pre = KP2P_ARQ_PREFIX + struct.pack("<I", len(buf))
+        self._send_ws(pre)
+        self._send_ws(buf)
+
+    def _iot(self, cmd, payload=b""):
+        self._send_raw(kp2p_iot_packet(cmd, self.sid, payload))
+
+    def api(self, cmd, payload):
+        self.tick += 1
+        self._iot(KP2P_IOT["DATA"], kp2p_api_packet(cmd, self.tick, payload))
+
+    def _recv_ws(self, deadline):
+        """Next complete WS message payload, or None on timeout/close."""
+        while True:
+            parsed = ws_parse_frame(self.buf)
+            if parsed:
+                fin, opcode, payload, used = parsed
+                self.buf = self.buf[used:]
+                if opcode == 8:
+                    return None
+                if opcode == 9:  # WS ping -> pong
+                    self.sock.sendall(ws_encode_frame(
+                        payload, opcode=10, mask_key=os.urandom(4)))
+                    continue
+                if opcode in (1, 2):
+                    if fin:
+                        return payload
+                    self.frag = bytearray(payload)
+                    continue
+                if opcode == 0 and self.frag is not None:
+                    self.frag += payload
+                    if fin:
+                        out = bytes(self.frag)
+                        self.frag = None
+                        return out
+                    continue
+                continue
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            self.sock.settimeout(min(remaining, self.timeout))
+            try:
+                chunk = self.sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                return None
+            if not chunk:
+                return None
+            self.buf += chunk
+
+    def _recv_iot(self, deadline):
+        """Next (iot_cmd, ecode, body); skips ARQ prefixes, answers pings."""
+        while time.time() < deadline:
+            msg = self._recv_ws(deadline)
+            if msg is None:
+                return None
+            if msg[:4] == KP2P_ARQ_PREFIX:
+                continue
+            if len(msg) < 32 or msg[:4] != KP2P_IOT_MAGIC:
+                continue
+            cmd = struct.unpack_from("<I", msg, 4)[0]
+            ecode = struct.unpack_from("<i", msg, 24)[0]
+            if cmd == KP2P_IOT["PING"]:
+                self._iot(KP2P_IOT["PONG"], bytes(96))
+                continue
+            return cmd, ecode, msg[32:]
+        return None
+
+    def connect(self):
+        deadline = time.time() + self.timeout * 3
+        self.sock = socket.create_connection(
+            (self.host, self.port), timeout=self.timeout)
+        # Title-Case headers: this firmware's upgrade parser is
+        # case-sensitive (levvy0g/hiseeu-c90-unchained).
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET / HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode())
+        self.sock.settimeout(self.timeout)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 8192:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head, _, rest = data.partition(b"\r\n\r\n")
+        if b" 101" not in head.split(b"\r\n", 1)[0]:
+            raise Kp2pError("websocket upgrade refused")
+        self.buf = rest
+        # ARQ open -> expect ARQ_OPEN_RES as first message.
+        self._send_ws(KP2P_ARQ_OPEN + struct.pack("<I", self.sid))
+        msg = self._recv_ws(deadline)
+        if not msg or msg[:16] != KP2P_ARQ_OPEN_RES:
+            raise Kp2pError("kp2p handshake unexpected answer")
+        self._iot(KP2P_IOT["OPEN_REQ"],
+                  struct.pack("<I", self.sid) + bytes(4))
+        got = self._recv_iot(deadline)
+        if not got or got[0] != KP2P_IOT["OPEN_RES"]:
+            raise Kp2pError("kp2p session open timeout")
+        if got[1] != 0:
+            raise Kp2pError(f"kp2p session refused code={got[1]}")
+        # AES login; a refusal here stops the probe (session caps).
+        self.api(KP2P_CMD["AUTH_REQ"],
+                 kp2p_aes_field(self.username)
+                 + kp2p_aes_field(self.password))
+        result = self.wait_api(KP2P_CMD["AUTH_RSP"], deadline)
+        if result is None:
+            raise Kp2pError("kp2p login timeout")
+        if result[0] != 0:
+            raise Kp2pError(f"kp2p login refused code={result[0]}")
+
+    def wait_api(self, want_cmd, deadline):
+        """Wait for an API reply -> (result, payload) or None."""
+        while time.time() < deadline:
+            got = self._recv_iot(deadline)
+            if got is None:
+                return None
+            _iot_cmd, _ecode, body = got
+            if len(body) < 24:
+                continue
+            magic, _v, _tick, cmd, result, plen = struct.unpack_from(
+                "<IIIIiI", body, 0)
+            if magic != KP2P_API_MAGIC:
+                continue  # media/other frame; probe never requests live
+            if cmd == want_cmd:
+                return result, body[24:24 + plen]
+        return None
+
+    def setup(self, cmd, request_obj, timeout=4.0):
+        """One settings request -> (result, response_text) or (None, '')."""
+        text = json.dumps(request_obj)
+        self.api(cmd, kp2p_setup_payload(cmd, text))
+        want = (KP2P_CMD["SETUP_RSP"] if cmd == KP2P_CMD["SETUP_REQ"]
+                else KP2P_CMD["SETUP2_RSP"])
+        got = self.wait_api(want, time.time() + timeout)
+        if got is None:
+            return None, ""
+        result, payload = got
+        return result, kp2p_setup_response_text(want, payload)
+
+    def close(self):
+        try:
+            if self.sock:
+                self.sock.sendall(ws_encode_frame(
+                    b"", opcode=8, mask_key=os.urandom(4)))
+                self.sock.close()
+        except OSError:
+            pass
+        self.sock = None
+
+
+# Winning KP2P candidate from the last probe, for /api/recordings.
+KP2P_WINNER = None
+
+
+def run_kp2p_probe(nvr):
+    """Bounded KP2P settings probe. Returns summary dict (redacted)."""
+    global KP2P_WINNER
+    KP2P_WINNER = None
+    now = datetime.now()
+    yday0 = now.replace(hour=0, minute=0, second=0,
+                        microsecond=0) - timedelta(days=1)
+    begin, end = yday0, yday0 + timedelta(days=1) - timedelta(seconds=1)
+    summary = {"port": nvr.kp2p_port, "window": f"{begin:%Y-%m-%d} (yesterday)",
+               "candidates": {}, "winner": None, "segments_found": 0}
+    session = Kp2pSession(nvr.host, nvr.kp2p_port, nvr.username,
+                          nvr.password)
+    try:
+        session.connect()
+    except (Kp2pError, OSError) as e:
+        summary["error"] = str(e)
+        log(f"probe kp2p: {summary}")
+        session.close()
+        return summary
+    summary["login"] = "ok"
+    deadline = time.time() + 60  # hard bound for the whole candidate list
+    try:
+        for name, cmd, req in kp2p_candidates(nvr, begin, end):
+            if time.time() > deadline:
+                summary["candidates"][name] = {"skipped": "deadline"}
+                continue
+            result, text = session.setup(cmd, req)
+            segs = parse_kp2p_segments(text, 1) if text else []
+            info = {"cmd": cmd, "api": req.get("API"), "result": result,
+                    "bytes": len(text.encode()), "segments_found": len(segs)}
+            info.update(summarize_json(text) if text else {"json": False})
+            summary["candidates"][name] = info
+            log(f"probe kp2p_{name}: {info}")
+            if segs and name != "sanity_stream_ircut":
+                summary["winner"] = name
+                summary["segments_found"] = len(segs)
+                KP2P_WINNER = (name, cmd, req.get("API"))
+                break
+    finally:
+        session.close()
+    log(f"probe kp2p: winner={summary['winner']} "
+        f"segments={summary['segments_found']}")
+    return summary
+
+
+def kp2p_recordings(nvr, channel, day):
+    """Segments for a day via the winning KP2P candidate, or []."""
+    if not KP2P_WINNER:
+        return []
+    _name, cmd, api_path = KP2P_WINNER
+    begin = datetime(day.year, day.month, day.day)
+    end = begin + timedelta(days=1) - timedelta(seconds=1)
+    param = json.loads(search_body_variant(
+        "aimsise", channel, begin, end))["Parameter"]
+    session = Kp2pSession(nvr.host, nvr.kp2p_port, nvr.username,
+                          nvr.password)
+    try:
+        session.connect()
+        _result, text = session.setup(
+            cmd, kp2p_envelope(nvr, api_path, param))
+        return parse_kp2p_segments(text, channel)
+    except (Kp2pError, OSError):
+        return []
+    finally:
+        session.close()
+
+
 # ---------- probe ----------
 
 def tcp_open(host, port, timeout=3.0):
@@ -426,6 +984,9 @@ def run_probe(nvr):
                        ("rtsp_554", 554)):
         results[name] = {"tcp_open": tcp_open(nvr.host, port)}
 
+    kp2p = run_kp2p_probe(nvr)
+    results["kp2p"] = kp2p
+
     flv_ok = any(results[k].get("looks_like_flv") or (
         results[k].get("status") == 200
         and results[k].get("bytes_sampled", 0) > 1024)
@@ -434,6 +995,8 @@ def run_probe(nvr):
         route = "netsdk-flv"
     elif flv_ok:
         route = "flv-hourly"
+    elif kp2p.get("winner"):
+        route = "kp2p-search"
     elif best:
         route = "netsdk-search-only"
     else:
@@ -462,6 +1025,9 @@ def recordings_for_day(nvr, channel, day):
     segments = parse_search_record(data, channel) if status == 200 else []
     if segments:
         return segments, "netsdk"
+    kp2p_segs = kp2p_recordings(nvr, channel, day)
+    if kp2p_segs:
+        return kp2p_segs, "kp2p"
     # Search empty/broken on some firmwares even with footage present;
     # hourly windows still play via flv.cgi if that route works.
     return hourly_segments(channel, day), "synthetic-hourly"

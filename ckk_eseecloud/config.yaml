@@ -1,5 +1,5 @@
 name: CKK eSeeCloud Camera Bridge
-version: "1.1.1"
+version: "1.2.0"
 slug: ckk_eseecloud
 description: Local live streams + recorded playback from a CKK / eSeeCloud NVR into Home Assistant, powered by go2rtc
 url: https://github.com/Mack437/ha-ckk-eseecloud
@@ -27,6 +27,7 @@ options:
   playback_enabled: true
   playback_port: 1986
   nvr_http_port: 80
+  kp2p_port: 10000
 schema:
   nvr_host: str
   username: str
@@ -40,3 +41,4 @@ schema:
   playback_enabled: bool
   playback_port: port
   nvr_http_port: port
+  kp2p_port: port
